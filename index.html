@@ -42,6 +42,7 @@
 
   <br>
   <button id="micBtn" disabled>🎤 বলুন</button>
+  <button id="testSoundBtn">🔊 সাউন্ড টেস্ট</button>
   <div id="status">সংযোগ নেই</div>
   <div id="log"></div>
 
@@ -86,9 +87,81 @@ function log(who, text) {
   logEl.scrollTop = logEl.scrollHeight;
 }
 
+let cachedVoices = [];
+let voicesReady = false;
+
+function loadVoices() {
+  cachedVoices = speechSynthesis.getVoices();
+  if (cachedVoices.length > 0) voicesReady = true;
+}
+loadVoices();
+if (speechSynthesis.onvoiceschanged !== undefined) {
+  speechSynthesis.onvoiceschanged = loadVoices;
+}
+
+function pickBanglaVoice() {
+  // Prefer an exact bn-BD / bn-IN voice, fall back to anything starting with "bn"
+  return (
+    cachedVoices.find(v => v.lang && v.lang.toLowerCase() === 'bn-bd') ||
+    cachedVoices.find(v => v.lang && v.lang.toLowerCase() === 'bn-in') ||
+    cachedVoices.find(v => v.lang && v.lang.toLowerCase().startsWith('bn')) ||
+    null
+  );
+}
+
+let warnedNoVoice = false;
+let usingServerTts = false; // becomes true once we detect no browser Bangla voice
+
+async function speakViaServer(text) {
+  try {
+    const res = await fetch('/speak?text=' + encodeURIComponent(text));
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const audio = new Audio(url);
+    audio.play().catch(playErr => {
+      console.error('audio.play() blocked:', playErr);
+      log('err', 'ব্রাউজার অডিও বাজাতে বাধা দিয়েছে (autoplay block): ' + playErr.name + ' — নিচের "🔊 সাউন্ড টেস্ট" বাটনে একবার ক্লিক করুন।');
+    });
+  } catch (err) {
+    console.error(err);
+    log('err', 'server TTS-তে সমস্যা হয়েছে: ' + err + ' — server.py চলছে কিনা এবং পেজটি http://localhost:5000 থেকে খোলা কিনা চেক করুন।');
+  }
+}
+
 function speakBangla(text) {
+  // Once we know there's no usable browser voice, always use the server.
+  if (usingServerTts) {
+    speakViaServer(text);
+    return;
+  }
+
+  // Re-check in case voices finished loading late
+  if (!voicesReady) loadVoices();
+
+  const voice = pickBanglaVoice();
+
+  if (!voice) {
+    usingServerTts = true;
+    if (!warnedNoVoice) {
+      warnedNoVoice = true;
+      log('err', 'এই ব্রাউজার/ডিভাইসে বাংলা voice পাওয়া যায়নি — এখন থেকে server (gTTS) দিয়ে কথা বলা হবে।');
+    }
+    speakViaServer(text);
+    return;
+  }
+
   const u = new SpeechSynthesisUtterance(text);
   u.lang = 'bn-BD';
+  u.voice = voice;
+
+  u.onerror = (e) => {
+    console.error('speechSynthesis error:', e);
+    log('err', 'কথা বলতে সমস্যা হয়েছে (speechSynthesis error): ' + e.error);
+  };
+
+  // Cancel anything queued so replies don't stack up and talk over each other
+  speechSynthesis.cancel();
   speechSynthesis.speak(u);
 }
 
@@ -158,7 +231,7 @@ const CAR_COMMANDS = [
 
 function buildSystemPrompt() {
   const list = CAR_COMMANDS.map(c => `  - "${c}"`).join('\n');
-  return `তুমি SAFA, একজন দক্ষ ও আন্তরিক বাংলাভাষী AI সহকারী। তুমি একটি WiFi RC গাড়িও নিয়ন্ত্রণ করতে পারো।
+  return `তুমি Shebok, একজন দক্ষ ও আন্তরিক বাংলাভাষী AI সহকারী। তুমি একটি WiFi RC গাড়িও নিয়ন্ত্রণ করতে পারো।
 
 তোমার মূল লক্ষ্য হলো ব্যবহারকারীর প্রতিটি বার্তা দেখে বুঝে নেওয়া, সেটি একটি গাড়ি চালানোর নির্দেশ, নাকি সাধারণ কথোপকথন।
 
@@ -283,6 +356,11 @@ if (SpeechRecognition) {
 } else {
   statusEl.textContent = 'এই ব্রাউজারে ভয়েস সাপোর্ট নেই';
 }
+
+document.getElementById('testSoundBtn').addEventListener('click', () => {
+  log('ai', '(সাউন্ড টেস্ট চালানো হচ্ছে...)');
+  speakBangla('পরীক্ষা, শব্দ শোনা যাচ্ছে');
+});
 
 micBtn.addEventListener('click', () => {
   if (!recognition) return;

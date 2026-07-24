@@ -1,0 +1,10 @@
+groq
+gtts
+#playsound if you use playsound. check tts
+pygame
+sounddevice
+scipy
+numpy
+python-dotenv
+requests
+flask
