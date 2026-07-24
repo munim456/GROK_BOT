@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="bn">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Bangla RC Car Control (WiFi + Groq AI)</title>
+<style>
+  body { font-family: sans-serif; text-align: center; background:#111; color:#eee; padding: 20px; }
+  button { font-size: 18px; padding: 14px 22px; margin: 8px; border-radius: 10px; border:none; cursor:pointer; }
+  #connectBtn { background:#2563eb; color:white; }
+  #micBtn { background:#16a34a; color:white; }
+  #micBtn.listening { background:#dc2626; }
+  #micBtn.thinking { background:#a16207; }
+  input#ipInput, input#keyInput { font-size: 16px; padding: 10px; border-radius: 8px; border: none; width: 220px; text-align:center; }
+  .row { margin-bottom: 10px; }
+  #log { text-align:left; max-width:480px; margin:20px auto; background:#1e1e1e; padding:10px;
+         border-radius:8px; height:280px; overflow-y:auto; font-size:14px; }
+  .you { color:#7dd3fc; }
+  .car { color:#86efac; }
+  .ai  { color:#fbbf24; }
+  .err { color:#f87171; }
+  #status { margin-top:10px; font-size:14px; color:#aaa; }
+  .hint { font-size:12px; color:#777; max-width:480px; margin:6px auto; }
+</style>
+</head>
+<body>
+  <h2>বাংলা RC কার কন্ট্রোল (WiFi + Groq AI)</h2>
+
+  <div class="row">
+    <input type="text" id="ipInput" placeholder="গাড়ির IP, যেমন 192.168.1.42">
+    <button id="connectBtn">সংযোগ পরীক্ষা করুন</button>
+  </div>
+
+  <div class="row">
+    <input type="password" id="keyInput" placeholder="আপনার Groq API Key">
+    <button id="saveKeyBtn">সেভ করুন</button>
+  </div>
+  <div class="hint">
+    আপনার API Key শুধু এই ব্রাউজারে (localStorage) সেভ থাকে, অন্য কোথাও পাঠানো হয় না —
+    শুধু Groq-এর সার্ভারে (api.groq.com) সরাসরি অনুরোধ পাঠাতে ব্যবহৃত হয়।
+  </div>
+
+  <br>
+  <button id="micBtn" disabled>🎤 বলুন</button>
+  <div id="status">সংযোগ নেই</div>
+  <div id="log"></div>
+
+<script>
+/*
+  Requires the phone/computer and the ESP32 to be on the SAME WiFi
+  network. Find the car's IP from the Serial Monitor (printed after it
+  connects to WiFi) or from the OLED screen, then type it into the box
+  above.
+
+  This version replaces the old fixed keyword matching with a real AI
+  (Groq, same model your Python SAFA app uses). The AI decides whether
+  you're giving the car an instruction or just chatting, exactly like
+  main.py / chat.py / prompts.py do.
+*/
+
+const IP_STORAGE_KEY  = 'banglarc_ip';
+const KEY_STORAGE_KEY = 'banglarc_groq_key';
+
+let carIp = localStorage.getItem(IP_STORAGE_KEY) || '';
+let groqKey = localStorage.getItem(KEY_STORAGE_KEY) || '';
+let recognizing = false;
+let busy = false; // true while waiting on the Groq API, to avoid overlapping requests
+
+const ipInput = document.getElementById('ipInput');
+const keyInput = document.getElementById('keyInput');
+const connectBtn = document.getElementById('connectBtn');
+const saveKeyBtn = document.getElementById('saveKeyBtn');
+const micBtn = document.getElementById('micBtn');
+const statusEl = document.getElementById('status');
+const logEl = document.getElementById('log');
+
+ipInput.value = carIp;
+keyInput.value = groqKey;
+
+function log(who, text) {
+  const p = document.createElement('div');
+  p.className = who;
+  const prefix = who === 'you' ? 'আপনি: ' : who === 'car' ? 'গাড়ি: ' : who === 'ai' ? 'AI: ' : '';
+  p.textContent = prefix + text;
+  logEl.appendChild(p);
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+function speakBangla(text) {
+  const u = new SpeechSynthesisUtterance(text);
+  u.lang = 'bn-BD';
+  speechSynthesis.speak(u);
+}
+
+function baseUrl() {
+  return 'http://' + carIp;
+}
+
+connectBtn.addEventListener('click', async () => {
+  carIp = ipInput.value.trim();
+  if (!carIp) {
+    statusEl.textContent = 'আগে গাড়ির IP লিখুন';
+    return;
+  }
+  localStorage.setItem(IP_STORAGE_KEY, carIp);
+  statusEl.textContent = 'পরীক্ষা করা হচ্ছে...';
+  try {
+    const res = await fetch(baseUrl() + '/', { method: 'GET' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const text = await res.text();
+    statusEl.textContent = 'সংযুক্ত ✅ (' + carIp + ')';
+    log('car', text);
+    updateMicAvailability();
+  } catch (err) {
+    console.error(err);
+    statusEl.textContent = 'সংযোগ ব্যর্থ ❌ — IP এবং WiFi চেক করুন';
+    log('err', String(err));
+    micBtn.disabled = true;
+  }
+});
+
+saveKeyBtn.addEventListener('click', () => {
+  groqKey = keyInput.value.trim();
+  localStorage.setItem(KEY_STORAGE_KEY, groqKey);
+  statusEl.textContent = groqKey ? 'API key সেভ হয়েছে ✅' : 'API key ফাঁকা';
+  updateMicAvailability();
+});
+
+function updateMicAvailability() {
+  micBtn.disabled = !(carIp && groqKey);
+}
+
+async function sendCommand(cmd) {
+  if (!carIp) {
+    statusEl.textContent = 'আগে সংযোগ পরীক্ষা করুন';
+    return;
+  }
+  log('you', '[কমান্ড] ' + cmd);
+  try {
+    const res = await fetch(baseUrl() + '/cmd?c=' + encodeURIComponent(cmd));
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const reply = await res.text();
+    log('car', reply);
+    speakBangla(reply);
+  } catch (err) {
+    console.error(err);
+    statusEl.textContent = 'সংযোগ বিচ্ছিন্ন — আবার চেষ্টা করুন';
+    log('err', String(err));
+  }
+}
+
+// Canonical Bangla command words the ESP32 sketch understands.
+// MUST match handleCommand() in bangla_voice_control_esp32.ino exactly.
+const CAR_COMMANDS = [
+  'সামনে', 'পেছনে', 'বামে', 'ডানে', 'থামো',
+  'ফলো', 'ফলো বন্ধ', 'খোলো', 'বন্ধ', 'তাপমাত্রা'
+];
+
+function buildSystemPrompt() {
+  const list = CAR_COMMANDS.map(c => `  - "${c}"`).join('\n');
+  return `তুমি SAFA, একজন দক্ষ ও আন্তরিক বাংলাভাষী AI সহকারী। তুমি একটি WiFi RC গাড়িও নিয়ন্ত্রণ করতে পারো।
+
+তোমার মূল লক্ষ্য হলো ব্যবহারকারীর প্রতিটি বার্তা দেখে বুঝে নেওয়া, সেটি একটি গাড়ি চালানোর নির্দেশ, নাকি সাধারণ কথোপকথন।
+
+গাড়ির জন্য নিচের নির্দিষ্ট (canonical) শব্দগুলোর একটিই ব্যবহার করা যাবে, অন্য কোনো শব্দ নয়:
+${list}
+
+ব্যবহারকারী "সামনে যাও", "একটু এগিয়ে যাও", "গাড়ি থামাও", "বাক্স খুলে দাও" ইত্যাদি যেকোনোভাবে বললেও, তুমি বুঝে উপরের তালিকা থেকে সবচেয়ে কাছাকাছি মিলে যাওয়া একটি শব্দ বেছে নেবে। কোনোটাই না মিললে এটিকে সাধারণ কথোপকথন হিসেবে ধরবে।
+
+তোমাকে অবশ্যই ONLY একটি বৈধ JSON অবজেক্ট দিয়ে উত্তর দিতে হবে, JSON ছাড়া কোনো অতিরিক্ত টেক্সট, ব্যাখ্যা, বা মার্কডাউন কোড ব্লক থাকবে না।
+
+যদি এটি গাড়ির নির্দেশ হয়:
+{"type": "command", "command": "<উপরের তালিকার একটি হুবহু শব্দ>"}
+
+যদি এটি সাধারণ কথোপকথন হয়:
+{"type": "chat", "reply": "<শুদ্ধ, সংক্ষিপ্ত ও সরাসরি বাংলা উত্তর>"}
+
+কথোপকথনের উত্তরে অপ্রয়োজনীয় ইংরেজি বা বিদেশি শব্দ ব্যবহার করবে না, এবং কোনো ভূমিকা ছাড়া সরাসরি উত্তর দেবে।`;
+}
+
+function extractJson(text) {
+  text = text.trim().replace(/^```(json)?/i, '').replace(/```$/, '').trim();
+  try {
+    return JSON.parse(text);
+  } catch (e) {
+    const match = text.match(/\{[\s\S]*\}/);
+    if (match) {
+      try { return JSON.parse(match[0]); } catch (e2) { return null; }
+    }
+    return null;
+  }
+}
+
+async function askGroq(heard) {
+  const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Authorization': 'Bearer ' + groqKey
+    },
+    body: JSON.stringify({
+      model: 'openai/gpt-oss-120b',
+      temperature: 0.3,
+      messages: [
+        { role: 'system', content: buildSystemPrompt() },
+        { role: 'user', content: heard }
+      ]
+    })
+  });
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error('Groq API HTTP ' + res.status + ' ' + errText);
+  }
+
+  const data = await res.json();
+  const raw = data.choices[0].message.content.trim();
+  return raw;
+}
+
+async function handleHeardText(heard) {
+  if (busy) return; // don't overlap requests
+  busy = true;
+  micBtn.classList.add('thinking');
+  micBtn.textContent = '🎤 ভাবছি...';
+
+  try {
+    const raw = await askGroq(heard);
+    const parsed = extractJson(raw);
+
+    if (parsed && parsed.type === 'command' && CAR_COMMANDS.includes(parsed.command)) {
+      await sendCommand(parsed.command);
+    } else if (parsed && parsed.type === 'chat' && parsed.reply) {
+      log('ai', parsed.reply);
+      speakBangla(parsed.reply);
+    } else {
+      // Model didn't return valid JSON — just speak whatever it said.
+      log('ai', raw);
+      speakBangla(raw);
+    }
+  } catch (err) {
+    console.error(err);
+    log('err', String(err));
+    statusEl.textContent = 'Groq API-তে সমস্যা হয়েছে — নিচে বিস্তারিত দেখুন';
+  } finally {
+    busy = false;
+    micBtn.classList.remove('thinking');
+    micBtn.textContent = recognizing ? '🎤 শুনছি...' : '🎤 বলুন';
+  }
+}
+
+const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+let recognition;
+if (SpeechRecognition) {
+  recognition = new SpeechRecognition();
+  recognition.lang = 'bn-BD';
+  recognition.continuous = true;
+  recognition.interimResults = false;
+
+  recognition.onresult = (event) => {
+    const heard = event.results[event.results.length - 1][0].transcript;
+    log('you', heard);
+    handleHeardText(heard);
+  };
+
+  recognition.onend = () => {
+    if (recognizing) recognition.start(); // keep listening
+  };
+
+  recognition.onerror = (event) => {
+    console.error('Speech recognition error:', event.error);
+    log('err', 'ভুল (error): ' + event.error);
+  };
+
+  recognition.onspeechstart = () => {
+    log('you', '(শব্দ ধরা পড়েছে...)');
+  };
+
+  recognition.onaudiostart = () => {
+    console.log('Mic audio stream started');
+  };
+
+} else {
+  statusEl.textContent = 'এই ব্রাউজারে ভয়েস সাপোর্ট নেই';
+}
+
+micBtn.addEventListener('click', () => {
+  if (!recognition) return;
+  recognizing = !recognizing;
+  micBtn.classList.toggle('listening', recognizing);
+  micBtn.textContent = recognizing ? '🎤 শুনছি...' : '🎤 বলুন';
+  if (recognizing) recognition.start();
+  else recognition.stop();
+});
+
+updateMicAvailability();
+</script>
+</body>
+</html>
